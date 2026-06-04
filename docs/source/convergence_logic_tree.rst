@@ -7,6 +7,112 @@ failure, when constraints are satisfied but the inner iLQR status is not
 ``Converged``, or when a trajectory appears unchanged despite a successful
 return.
 
+.. danger::
+
+   **Top failure mode — multi-RW (≥2 reaction wheels) do-nothing solve is a
+   CONFIG TRAP, not a solver bug.** Symptom: the solve returns ``ok=False`` with
+   the *untouched warm-start* trajectory (zero control, no slew), inner status
+   ``RegularizationExceeded`` and ``accepted_steps = 0`` at every outer
+   iteration; the backward pass fails at every regularization value from
+   ``reg_init`` up to ``reg_max``. Single-wheel (3+1) configs survive; 3+3 fails.
+
+   **Before suspecting the solver, check two things (re-verified 2026-06-02 —
+   the earlier "deep solver bug" diagnosis was WRONG):**
+
+   1. **Is a stale ``.so`` loaded?** Python loads
+      ``Generalized_ADCS/SALTRO/build/saltro_py*.so``. If that binary lags
+      ``src/`` you can chase a bug that the source already fixed. Rebuild
+      (``cd build && make saltro_py``) *first*. This alone produced most of the
+      phantom 3+3 failures.
+   2. **Is the cost config the multi-RW-safe pairing?** Pristine ``HEAD``
+      converges 3+3 with ``cost_hess_gauss_newton = True`` **and**
+      ``ang_cost_func_type = 4`` (``(1-c)²``, ``f''=2``); it does *not* converge
+      with the old ADCS defaults ``cost_hess_gauss_newton = False`` +
+      ``ang_cost_func_type = 2`` (``acos``).
+
+   **Why the bad config fails — genuine negative curvature, not conditioning**
+   (``equilibrate_quu`` does not help): ``acos`` has ``f'' = -c/(omc2·s) < 0``
+   for ``c = cos(angle) > 0`` (target within 90°), so with full-Newton
+   (``cost_hess_gauss_newton = False``) the attitude block of ``Q_xx`` is
+   indefinite. ``P_k`` is propagated from the **unregularized** ``Q_uu``
+   (``P_k = Q_xx + Kᵀ Q_uu K + …``), so that concave attitude mode survives into
+   the value function; the reaction wheels' huge attitude authority
+   (``B_rw ~ torque / tiny_wheel_inertia``) then amplifies it through
+   ``B_rwᵀ P_k B_rw`` into a massive negative RW-block eigenvalue (≈ −3.4e10,
+   ``λ_max ≈ 1.4e12``) that exceeds ``reg_max``. Magnetorquers (weak ``m×B``)
+   amplify far less, so 3+1 (one amplifier) survives the same bad config while
+   3+3 (three) does not. ``ang_cost_func_type = 5`` is **not implemented** in
+   ``angCostShape`` (falls through ``default:`` to the non-convex ``acos`` shape).
+
+   **Fix = config, applied 2026-06-02.** The ADCS ``CostConfig``
+   (``ADCS/controller/saltro/SALTRO_pass_settings.py``) now defaults to
+   ``ang_cost_func_type = 4`` and newly exposes ``cost_hess_gauss_newton = True``
+   (it previously fell through to the C++ default ``False``). With ``GN = True``
+   the attitude cost Hessian is PSD **by construction**, so ``P_k`` never inherits
+   a concave attitude mode for the wheels to amplify — no solver change required.
+
+   **What does NOT help (don't re-try these):** a ``P_k`` PSD-clip after the
+   Riccati update was implemented and ablated — results are *identical* with and
+   without it once ``GN = True`` + type 4 are set (it is **not** load-bearing).
+   The proper Gauss-Newton curvature ``f'²/(2f)`` (vs the raw shape ``f.fpp``) is
+   a no-op for type 4 (both give 2); its only effect is making the ``acos``
+   default itself PSD, which matters only if you must keep ``ang_cost_func_type =
+   2``. Neither is needed for the default config above.
+
+.. warning::
+
+   **Second multi-RW do-nothing cause — a nonzero ``ang_vel_err_dir`` (or
+   ``ang_vel_mag``) cost.** Same symptom as above (``ok=False``, do-nothing,
+   ``RegularizationExceeded``) but a different source: the backward-pass Hessian
+   addends for the ``ang_vel_err_dir`` (Lyapunov rate-direction cross-term) and
+   ``ang_vel_mag`` costs are **not implemented** (``stageCostHessians`` "KNOWN
+   GAP" in ``satellite.cpp``). The gradient is applied without its curvature, so
+   on 3MTQ+3RW the quadratic model is inconsistent and the solve produces no
+   accepted step. Found 2026-06-02 wiring P2.6 to SALTRO: with everything else
+   identical, adding ``ang_vel_err_dir = 1e2`` flipped a converging plan to
+   ``ok=False``. **Keep ``ang_vel_err_dir = 0`` and ``ang_vel_mag = 0``** (the
+   ADCS ``CostConfig`` defaults already do); use ``ang_vel`` for rate damping.
+   Proper fix = implement the missing ``(ω,ω)`` / ``(q,q)`` Hessian terms.
+
+.. tip::
+
+   **A SOLVE THAT CONVERGES CLEANLY CAN STILL GIVE A BAD CLOSED LOOP — and that is
+   almost always a cost-tuning / plan problem, NOT a SALTRO capability limit**
+   (corrected 2026-06-04, after weeks of wrongly blaming SALTRO as "limited" /
+   "loose ~5 deg tracking" / "only holds ~10 deg"). Two lessons from wiring P2.6
+   (cold-gas leak, anti-ram, 3MTQ+3RW):
+
+   1. **The closed loop follows the nominal almost exactly.** In P2.6 the tracked
+      pointing error and the *planned* nominal error were within noise of each
+      other at every timestep. So when the closed loop looks bad, do not reach for
+      "tracking is loose" or "SALTRO can't do this" — pull the active trajectory's
+      nominal and look at it. The fault is in the plan (cost weights), and the
+      TVLQR is faithfully reproducing it.
+
+   2. **A momentum penalty (`rw_AM_weight`) that is too stiff makes the converged
+      plan DUMP absorbed wheel momentum in a body-torquing lump.** When a constant
+      disturbance (a leak) appears, the wheels absorb it (their momentum ramps); a
+      stiff ``rw_AM_weight`` (1e3) then makes the very next replan plan to dump that
+      momentum back to the MTQ, which torques the body → a ~5 deg transient spike
+      that the tracker follows. This was misread as a SALTRO "10 deg tracking
+      limitation" for weeks. A LIGHT penalty (``rw_AM_weight = 1e1``) lets the
+      wheels HOLD the disturbance: no spike, sub-degree hold, clean recovery on the
+      feedforward replan. (Cranking ``rw_AM`` up with ``mtq_control_weight = 0`` to
+      force gentler dumping does NOT work — same lump, bigger. Continuous gentle
+      desaturation needs the desat-knee, ``RWh_desat_mult``.)
+
+   3. **SALTRO's disturbance feedforward genuinely reaches its optimizer** — the
+      SALTRO controller rebuilds the C++ satellite inside ``calculate_trajectory``,
+      so ``plan_for_prop``/``gendist`` set at a replan IS applied (``u_ref`` counters
+      the leak). This is the OPPOSITE of OldPlanner, whose C++ ``Planner`` copies
+      the satellite once at construction, so a disturbance set on ``planner_settings``
+      after init was a silent no-op (it planned the undisturbed problem; the leak
+      was absorbed entirely by the proportional TVLQR as a constant offset). The
+      real fix (``PlanAndTrackBase._refresh_planner_if_dirty``) makes the disturbance
+      reach OldPlanner too — which then DIVERGES on the disturbed problem (a 174 deg
+      warm-start spike). So OldPlanner, not SALTRO, was the limited one; its
+      "0.3 deg leak rejection" was an artifact of ignoring the leak.
+
 The three layers are:
 
 .. raw:: html
