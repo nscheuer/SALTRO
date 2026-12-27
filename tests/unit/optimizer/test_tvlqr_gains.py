@@ -31,11 +31,10 @@ from sat_0_3_rw import create_satellite as create_satellite_rw
 
 SEC_PER_CENTURY = 36525.0 * 86400.0
 
-# A window longer than the (200 s) trajectories below, with zero overlap, yields
-# a single chunk spanning the whole horizon -- i.e. chunking is a no-op. (A
-# nonzero overlap re-chunks even past the horizon, because the loop's next start
-# = end + 1 - overlap_steps lands back inside the trajectory; and a window/dt
-# ratio beyond INT_MAX overflows the step count, so keep the magnitude modest.)
+# A window longer than the (200 s) trajectories below yields a single chunk
+# spanning the whole horizon -- i.e. chunking is a no-op, with or without an
+# overlap (see the stitching tests at the end of this file). A window/dt ratio
+# beyond INT_MAX overflows the step count, so keep the magnitude modest.
 SINGLE_CHUNK_LEN = 1000.0
 
 
@@ -220,3 +219,43 @@ def test_feedback_gains_track_plan_better_than_open_loop(tvlqr_len, tvlqr_overla
     # Feedback must contain the perturbation: final tracking error at least 2x
     # smaller than open loop (empirically ~35x for the full-window gains).
     assert err_closed[-1] < 0.5 * err_open[-1]
+
+
+# ---------------------------------------------------------------------------
+# Stitching ends at the chunk that reaches the last knot
+# ---------------------------------------------------------------------------
+# Before the fix the loop went on after a chunk had reached the last knot: its
+# next start (end + 1 - overlap) is back inside the trajectory, so it solved a
+# series of ever shorter tail chunks, and each one removed a full overlap from
+# the stitched list while adding fewer blocks than that. The result was short by
+# overlap*(overlap-1)/2 blocks, padded with zeros at the end, and the blocks
+# before the padding came from very short windows. With an overlap of 60 steps
+# on a 1000-step plan every returned gain was zero.
+def test_overlap_window_covering_horizon_is_a_single_chunk():
+    # One window covers the plan: the overlap has nothing to stitch.
+    K_single = _solve(tvlqr_len=SINGLE_CHUNK_LEN, tvlqr_overlap=0.0)["K"]
+    K_overlap = _solve(tvlqr_len=SINGLE_CHUNK_LEN, tvlqr_overlap=250.0)["K"]
+    assert np.array_equal(K_single, K_overlap)
+
+
+def test_last_chunk_gains_are_the_whole_plan_gains():
+    # A Riccati sweep runs backward from the last knot, so the gains of the
+    # chunk that ends there are the whole-plan gains of the same knots. That
+    # chunk is always longer than the overlap, so at least the last overlap + 1
+    # gain blocks must equal the single-chunk result.
+    dt, length, overlap = 5.0, 60.0, 30.0
+    full = _solve(dt=dt, tvlqr_len=SINGLE_CHUNK_LEN, tvlqr_overlap=0.0)
+    chunked = _solve(dt=dt, tvlqr_len=length, tvlqr_overlap=overlap)
+    assert np.array_equal(full["X"], chunked["X"])  # same plan, only the gains differ
+    n_red = full["sat"].reducedStateDim
+    N = full["X"].shape[1]
+    K_full = _gain_list(full["K"], n_red, N)
+    K_chunked = _gain_list(chunked["K"], n_red, N)
+    overlap_steps = int(overlap // dt)
+    assert overlap_steps * (overlap_steps - 1) // 2 > 0  # the old loop loses blocks here
+    assert np.any(K_full[N - 2 - overlap_steps] != 0.0)
+    for k in range(N - 2 - overlap_steps, N - 1):  # block N-1 is the unused last one
+        np.testing.assert_allclose(K_chunked[k], K_full[k], rtol=1e-9, atol=1e-12,
+                                   err_msg=f"gain block {k} of {N - 1}")
+    # Earlier chunks end before the last knot, so the gains do differ there.
+    assert np.max(np.abs(chunked["K"] - full["K"])) > 1e-6

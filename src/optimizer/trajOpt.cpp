@@ -102,6 +102,16 @@ static std::vector<Eigen::MatrixXd> compute_gains_chunked(
 			K_stitched.insert(K_stitched.end(), K_chunk.begin(), K_chunk.end());
 		}
 
+		// The chunk that reaches the last knot is the last one. Without this the
+		// next start (end + 1 - overlap) is back inside the trajectory: the loop
+		// then solved ever shorter tail chunks, each removing a full overlap from
+		// the stitched list while adding fewer blocks than that, so the result
+		// came out overlap*(overlap-1)/2 blocks short, zero-padded at the end,
+		// with the blocks before the padding taken from very short windows.
+		if (end_k >= total_gain_steps - 1) {
+			break;
+		}
+
 		int next_start = end_k + 1 - overlap_steps;
 		if (next_start <= start_k) {
 			next_start = start_k + 1;

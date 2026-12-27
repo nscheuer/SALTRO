@@ -24,9 +24,9 @@ namespace {
 
 constexpr double SEC_PER_CENTURY = 36525.0 * 86400.0;
 
-// A window longer than the (200 s) trajectory below with zero overlap is a
-// single chunk spanning the whole horizon (see the .py twin for why overlap
-// must be zero, and why the magnitude is kept modest).
+// A window longer than the (200 s) trajectory below is a single chunk spanning
+// the whole horizon, with or without an overlap (see the .py twin for why the
+// magnitude is kept modest).
 constexpr double SINGLE_CHUNK_LEN = 1000.0;
 
 PlannerSettings makeSettings(double dt_seconds, double tvlqr_len, double tvlqr_overlap) {
@@ -214,6 +214,44 @@ TEST_CASE("shorter windows change the gains but stay bounded",
 	REQUIRE(chunked.K.allFinite());
 	REQUIRE((chunked.K - full.K).cwiseAbs().maxCoeff() > 1e-6);
 	REQUIRE(chunked.K.cwiseAbs().maxCoeff() <= 5.0 * full.K.cwiseAbs().maxCoeff());
+}
+
+// Stitching ends at the chunk that reaches the last knot. Before that fix the
+// loop went on with ever shorter tail chunks, each removing a full overlap from
+// the stitched list, so the result came out overlap*(overlap-1)/2 blocks short
+// and zero-padded (see the .py twin).
+TEST_CASE("an overlapping window covering the horizon is a single chunk",
+          "[optimizer][tvlqr][gains]") {
+	const SolveResult a = solveRW(10.0, 200.0, SINGLE_CHUNK_LEN, 0.0);
+	const SolveResult b = solveRW(10.0, 200.0, SINGLE_CHUNK_LEN, 250.0);
+	REQUIRE(a.K.cols() == b.K.cols());
+	REQUIRE((a.K - b.K).cwiseAbs().maxCoeff() == 0.0);
+}
+
+TEST_CASE("the last chunk's gains are the whole-plan gains",
+          "[optimizer][tvlqr][gains]") {
+	// A Riccati sweep runs backward from the last knot, so the chunk that ends
+	// there reproduces the whole-plan gains of its knots; it is always longer
+	// than the overlap.
+	const double dt = 5.0;
+	const double overlap = 30.0;
+	const SolveResult full = solveRW(dt, 200.0, SINGLE_CHUNK_LEN, 0.0);
+	const SolveResult chunked = solveRW(dt, 200.0, 60.0, overlap);
+	REQUIRE(full.N == chunked.N);
+	REQUIRE((full.X - chunked.X).cwiseAbs().maxCoeff() == 0.0);
+	const int N = full.N;
+	const int n_red = static_cast<int>(full.K.cols()) / N;
+	const int overlap_steps = static_cast<int>(std::floor(overlap / dt));
+	REQUIRE(overlap_steps * (overlap_steps - 1) / 2 > 0);
+	REQUIRE(full.K.block(0, (N - 2 - overlap_steps) * n_red, full.K.rows(), n_red)
+	            .cwiseAbs().maxCoeff() > 0.0);
+	for (int k = N - 2 - overlap_steps; k < N - 1; ++k) {
+		const Eigen::MatrixXd Kf = full.K.block(0, k * n_red, full.K.rows(), n_red);
+		const Eigen::MatrixXd Kc = chunked.K.block(0, k * n_red, chunked.K.rows(), n_red);
+		INFO("gain block " << k << " of " << N - 1);
+		REQUIRE((Kc - Kf).cwiseAbs().maxCoeff() <= 1e-12 + 1e-9 * Kf.cwiseAbs().maxCoeff());
+	}
+	REQUIRE((chunked.K - full.K).cwiseAbs().maxCoeff() > 1e-6);
 }
 
 TEST_CASE("feedback gains track the plan better than open loop (eq. 7.39)",
